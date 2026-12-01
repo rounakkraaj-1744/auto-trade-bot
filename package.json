@@ -2,14 +2,16 @@
   "name": "bot",
   "private": true,
   "scripts": {
+    "tui": "cd apps/frontend && bun run dev",
     "build": "turbo run build",
-    "dev": "turbo run dev",
+    "dev": "cd apps/frontend && bun run dev",
     "lint": "turbo run lint",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "check-types": "turbo run check-types"
   },
   "devDependencies": {
     "prettier": "3.9.6",
+    "@types/react": "^19.2.0",
     "turbo": "^2.11.13",
     "typescript": "7.0.2"
   },

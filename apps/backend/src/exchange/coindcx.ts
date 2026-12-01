@@ -13,7 +13,9 @@ export interface Candle {
 }
 
 function normalizeCandle(value: unknown): Candle | null {
-    if (!value || typeof value !== "object") return null;
+    if (!value || typeof value !== "object") 
+        return null;
+
     const record = value as Record<string, unknown>;
     const candle = {
         time: Number(record.time),
@@ -23,8 +25,13 @@ function normalizeCandle(value: unknown): Candle | null {
         close: Number(record.close),
         volume: Number(record.volume),
     };
-    if (![candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume].every(Number.isFinite)) return null;
-    if (candle.open <= 0 || candle.close <= 0 || candle.low <= 0 || candle.high < Math.max(candle.open, candle.close) || candle.low > Math.min(candle.open, candle.close) || candle.volume < 0) return null;
+
+    if (![candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume].every(Number.isFinite)) 
+        return null;
+
+    if (candle.open <= 0 || candle.close <= 0 || candle.low <= 0 || candle.high < Math.max(candle.open, candle.close) || candle.low > Math.min(candle.open, candle.close) || candle.volume < 0) 
+        return null;
+
     return candle;
 }
 

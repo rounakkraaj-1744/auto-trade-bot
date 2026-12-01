@@ -15,6 +15,50 @@ type Direction = "NEW" | "UP" | "DOWN" | "SAME";
 interface Position { entryPrice: number; quantity: number; investedAmount: number; openedAt: string }
 interface Trade { coin: string; entryPrice: number; exitPrice: number; quantity: number; investedAmount: number; saleProceeds: number; realizedPnL: number; openedAt: string; closedAt: string }
 
+export interface DashboardSnapshot {
+  mode: "PAPER" | "LIVE";
+  quote: string;
+  currencySymbol: string;
+  strategy: string;
+  marketStatus: string;
+  accountStatus: string;
+  privateSocketStatus: string;
+  marketError: string;
+  accountError: string;
+  initialBalance: number;
+  availableBalance: number;
+  invested: number;
+  marketValue: number;
+  portfolioValue: number;
+  realizedPnL: number;
+  unrealizedPnL: number;
+  openPositions: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  winRate: number;
+  grossProfit: number;
+  grossLoss: number;
+  averageWin: number;
+  averageLoss: number;
+  bestTrade: number;
+  worstTrade: number;
+  markets: Array<{ symbol: string; price?: number; direction: Direction; fastSma?: number; slowSma?: number; signal: Signal; orderStatus: string; updatedAt: string }>;
+  positions: Array<{ symbol: string; quantity: number; entryPrice: number; currentPrice: number; invested: number; marketValue: number; pnl: number; pnlPercent: number; openedAt: string }>;
+  trades: Trade[];
+  balances: Array<{ currency: string; balance: number; locked_balance: number }>;
+  equity: number[];
+  events: Array<{ time: string; level: "INFO" | "WARN" | "ERROR" | "TRADE"; message: string }>;
+}
+
+const snapshotListeners = new Set<(snapshot: DashboardSnapshot) => void>();
+const events: DashboardSnapshot["events"] = [];
+function addEvent(level: DashboardSnapshot["events"][number]["level"], message: string) {
+  events.unshift({ time: new Date().toLocaleTimeString("en-GB", { hour12: false }), level, message });
+  events.splice(30);
+}
+
 const coins = [...new Set(config.pairs.map(pair => pair.trim().toUpperCase()).filter(Boolean))];
 const prices = new Map<string, number>();
 const directions = new Map<string, Direction>();
@@ -43,75 +87,127 @@ let accountBalances: Array<{ currency: string; balance: number; locked_balance: 
 let socket: SocketIOClient.Socket | undefined;
 let privateSocket: SocketIOClient.Socket | undefined;
 let shuttingDown = false;
+let tickerPollInFlight = false;
 
 function restoreAccount() {
   const saved = db.prepare("SELECT balance, realized_pnl FROM sma_paper_state WHERE id=1").get() as { balance: number; realized_pnl: number } | null;
   balance = saved?.balance ?? config.capital;
   realizedPnL = saved?.realized_pnl ?? 0;
+
   const rows = db.prepare("SELECT coin, entry_price AS entryPrice, quantity, invested_amount AS investedAmount, opened_at AS openedAt FROM sma_paper_positions").all() as Array<Position & { coin: string }>;
-  for (const row of rows) positions.set(row.coin, { entryPrice: row.entryPrice, quantity: row.quantity, investedAmount: row.investedAmount, openedAt: row.openedAt });
+
+  for (const row of rows)
+    positions.set(row.coin, {
+      entryPrice: row.entryPrice,
+      quantity: row.quantity,
+      investedAmount: row.investedAmount,
+      openedAt: row.openedAt
+    });
+
   trades.push(...(db.prepare("SELECT coin, entry_price AS entryPrice, exit_price AS exitPrice, quantity, invested_amount AS investedAmount, sale_proceeds AS saleProceeds, realized_pnl AS realizedPnL, opened_at AS openedAt, closed_at AS closedAt FROM sma_paper_trades ORDER BY id").all() as Trade[]));
-  for (const trade of trades) executionStatus.set(trade.coin, "SELL EXECUTED");
-  for (const coin of positions.keys()) executionStatus.set(coin, "POSITION RESTORED");
-  if (!saved) persistAccount();
+
+  for (const trade of trades)
+    executionStatus.set(trade.coin, "SELL EXECUTED");
+
+  for (const coin of positions.keys())
+    executionStatus.set(coin, "POSITION RESTORED");
+
+  if (!saved)
+    persistAccount();
+
   accountBalances = db.prepare("SELECT currency, balance, locked_balance FROM coindcx_balances ORDER BY currency").all() as typeof accountBalances;
   accountConnectionStatus = "BALANCE API OK";
   accountError = "";
+
   const liveRows = db.prepare("SELECT coin, entry_price AS entryPrice, quantity, invested_amount AS investedAmount, opened_at AS openedAt FROM coindcx_live_positions").all() as Array<Position & { coin: string }>;
-  for (const row of liveRows) livePositions.set(row.coin, { entryPrice: row.entryPrice, quantity: row.quantity, investedAmount: row.investedAmount, openedAt: row.openedAt });
+
+  for (const row of liveRows)
+    livePositions.set(row.coin, {
+      entryPrice: row.entryPrice,
+      quantity: row.quantity,
+      investedAmount: row.investedAmount,
+      openedAt: row.openedAt
+    });
+
   liveTrades.push(...(db.prepare("SELECT coin, entry_price AS entryPrice, exit_price AS exitPrice, quantity, invested_amount AS investedAmount, sale_proceeds AS saleProceeds, realized_pnl AS realizedPnL, opened_at AS openedAt, closed_at AS closedAt FROM coindcx_live_trades ORDER BY id").all() as Trade[]));
-  console.log(`Restored ${trades.length} completed trades and ${positions.size} open positions from SQLite.`);
+  addEvent("INFO", `Restored ${trades.length} trades and ${positions.size} positions from SQLite`);
 }
 
 function saveBalances(data: unknown) {
-  if (!Array.isArray(data)) return;
+  if (!Array.isArray(data))
+    return;
+
   const rows = data.map(item => item && typeof item === "object" ? item as Record<string, unknown> : null).filter((item): item is Record<string, unknown> => item !== null).map(item => ({ currency: String(item.currency_short_name ?? item.currency ?? "").toUpperCase(), balance: Number(item.balance), locked: Number(item.locked_balance ?? 0) })).filter(item => item.currency && Number.isFinite(item.balance) && Number.isFinite(item.locked));
+
   if (rows.length) {
     const transaction = db.transaction(() => {
       const upsert = db.prepare("INSERT INTO coindcx_balances (currency,balance,locked_balance,updated_at) VALUES (?,?,?,?) ON CONFLICT(currency) DO UPDATE SET balance=excluded.balance,locked_balance=excluded.locked_balance,updated_at=excluded.updated_at");
-      for (const row of rows) upsert.run(row.currency, row.balance, row.locked, Date.now());
+      for (const row of rows)
+        upsert.run(row.currency, row.balance, row.locked, Date.now());
     });
+
     transaction();
   }
+
   accountBalances = db.prepare("SELECT currency, balance, locked_balance FROM coindcx_balances ORDER BY currency").all() as typeof accountBalances;
+
+  if (rows.length)
+    addEvent("INFO", `Exchange balances refreshed · ${rows.length} currencies`);
 }
 
 function saveAccountEvent(kind: "order" | "trade", data: unknown) {
   const events = Array.isArray(data) ? data : [data];
+
   const transaction = db.transaction(() => {
     for (const item of events) {
-      if (!item || typeof item !== "object") continue;
+      if (!item || typeof item !== "object")
+        continue;
+
       const event = item as Record<string, unknown>;
       const payload = JSON.stringify(event);
       const key = String(event.id ?? event.t ?? event.client_order_id ?? `${Date.now()}-${Math.random()}`);
+
       if (kind === "order") {
         db.prepare("INSERT OR IGNORE INTO coindcx_order_events (event_key,order_id,market,side,status,payload_json,received_at) VALUES (?,?,?,?,?,?,?)").run(key, String(event.id ?? ""), String(event.market ?? ""), String(event.side ?? ""), String(event.status ?? ""), payload, Date.now());
-      } else {
+      }
+      else {
         db.prepare("INSERT OR IGNORE INTO coindcx_trade_events (event_key,order_id,market,price,quantity,payload_json,received_at) VALUES (?,?,?,?,?,?,?)").run(key, String(event.o ?? event.order_id ?? ""), String(event.s ?? event.market ?? ""), Number(event.p ?? event.price) || null, Number(event.q ?? event.quantity) || null, payload, Date.now());
       }
     }
   });
+
   transaction();
-  if (kind === "order") reconcileLiveOrders(events);
+
+  if (kind === "order")
+    reconcileLiveOrders(events);
 }
 
 function reconcileLiveOrders(events: unknown[]) {
   for (const value of events) {
-    if (!value || typeof value !== "object") continue;
+    if (!value || typeof value !== "object")
+      continue;
+
     const event = value as Record<string, unknown>;
     const market = exchangeMarketSymbol(String(event.market ?? ""));
     const coin = coins.find(symbol => exchangeMarketSymbol(symbol) === market);
     const status = String(event.status ?? "").toLowerCase();
     const pending = coin ? livePending.get(coin) : undefined;
-    if (!coin || !pending || !["filled", "partially_filled", "rejected", "cancelled"].includes(status)) continue;
+
+    if (!coin || !pending || !["filled", "partially_filled", "rejected", "cancelled"].includes(status))
+      continue;
+
     const updateOrderId = String(event.id ?? "");
     const updateClientId = String(event.client_order_id ?? "");
-    if ((pending.orderId && updateOrderId && pending.orderId !== updateOrderId) || (updateClientId && pending.clientOrderId !== updateClientId)) continue;
+
+    if ((pending.orderId && updateOrderId && pending.orderId !== updateOrderId) || (updateClientId && pending.clientOrderId !== updateClientId))
+      continue;
+
     const remaining = Number(event.remaining_quantity ?? pending.quantity);
     const cumulativeFilled = Math.max(0, pending.quantity - (Number.isFinite(remaining) ? remaining : pending.quantity));
     const filled = Math.max(0, cumulativeFilled - pending.appliedQuantity);
     const fillPrice = Number(event.avg_price ?? event.price_per_unit ?? pending.price);
     const current = livePositions.get(coin);
+
     if (filled > 0 && Number.isFinite(fillPrice) && fillPrice > 0) {
       if (pending.side === "buy") {
         const oldQuantity = current?.quantity ?? 0;
@@ -120,11 +216,13 @@ function reconcileLiveOrders(events: unknown[]) {
         const openedAt = current?.openedAt ?? pending.submittedAt;
         const position = { entryPrice: investedAmount / quantity, quantity, investedAmount, openedAt };
         const transaction = db.transaction(() => db.prepare("INSERT INTO coindcx_live_positions (coin,entry_price,quantity,invested_amount,opened_at) VALUES (?,?,?,?,?) ON CONFLICT(coin) DO UPDATE SET entry_price=excluded.entry_price,quantity=excluded.quantity,invested_amount=excluded.invested_amount").run(coin, position.entryPrice, quantity, investedAmount, openedAt));
-        transaction(); livePositions.set(coin, position);
-      } else if (current) {
+        transaction(); livePositions.set(coin, position); addEvent("TRADE", `LIVE buy filled · ${coin}`);
+      }
+      else if (current) {
         const sold = Math.min(current.quantity, filled);
         const proceeds = sold * fillPrice;
         const pnl = proceeds - sold * current.entryPrice;
+
         if (sold >= current.quantity - 1e-12) {
           const closedAt = new Date(Number(event.updated_at ?? Date.now())).toISOString().replace("T", " ").slice(0, 19);
           const trade: Trade = { coin, entryPrice: current.entryPrice, exitPrice: fillPrice, quantity: sold, investedAmount: sold * current.entryPrice, saleProceeds: proceeds, realizedPnL: pnl, openedAt: current.openedAt, closedAt };
@@ -132,8 +230,9 @@ function reconcileLiveOrders(events: unknown[]) {
             db.prepare("INSERT INTO coindcx_live_trades (coin,entry_price,exit_price,quantity,invested_amount,sale_proceeds,realized_pnl,opened_at,closed_at) VALUES (?,?,?,?,?,?,?,?,?)").run(coin, trade.entryPrice, trade.exitPrice, trade.quantity, trade.investedAmount, trade.saleProceeds, trade.realizedPnL, trade.openedAt, trade.closedAt);
             db.prepare("DELETE FROM coindcx_live_positions WHERE coin=?").run(coin);
           });
-          transaction(); liveTrades.push(trade); livePositions.delete(coin);
-        } else {
+          transaction(); liveTrades.push(trade); livePositions.delete(coin); addEvent("TRADE", `LIVE sell filled · ${coin} · P&L ${pnl.toFixed(2)} ${config.quote}`);
+        }
+        else {
           const quantity = current.quantity - sold;
           const investedAmount = quantity * current.entryPrice;
           const transaction = db.transaction(() => db.prepare("UPDATE coindcx_live_positions SET quantity=?,invested_amount=? WHERE coin=?").run(quantity, investedAmount, coin));
@@ -153,35 +252,67 @@ function persistAccount() {
   const transaction = db.transaction(() => {
     db.prepare("INSERT INTO sma_paper_state (id,balance,realized_pnl) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET balance=excluded.balance, realized_pnl=excluded.realized_pnl").run(balance, realizedPnL);
   });
+
   transaction();
 }
 
 function updateStrategy(coin: string, price: number) {
   const history = priceHistory.get(coin) ?? [];
   history.push(price);
-  if (history.length > config.slowSMA) history.shift();
+
+  if (history.length > config.slowSMA)
+    history.shift();
+
   priceHistory.set(coin, history);
-  if (history.length < config.slowSMA) { signals.set(coin, "WAITING DATA"); return; }
+
+  if (history.length < config.slowSMA) {
+    signals.set(coin, "WAITING DATA");
+    return;
+  }
+
   const nextFast = history.slice(-config.fastSMA).reduce((sum, value) => sum + value, 0) / config.fastSMA;
   const nextSlow = history.reduce((sum, value) => sum + value, 0) / config.slowSMA;
   const previousFast = fastSma.get(coin); const previousSlow = slowSma.get(coin);
+
   fastSma.set(coin, nextFast); slowSma.set(coin, nextSlow);
-  if (previousFast === undefined || previousSlow === undefined) { signals.set(coin, "HOLD"); return; }
-  if (previousFast <= previousSlow && nextFast > nextSlow) signals.set(coin, "BUY");
-  else if (previousFast >= previousSlow && nextFast < nextSlow) signals.set(coin, "SELL");
-  else if (!signals.has(coin)) signals.set(coin, "HOLD");
+
+  if (previousFast === undefined || previousSlow === undefined) {
+    signals.set(coin, "HOLD");
+    return;
+  }
+
+  if (previousFast <= previousSlow && nextFast > nextSlow)
+    signals.set(coin, "BUY");
+
+  else if (previousFast >= previousSlow && nextFast < nextSlow)
+    signals.set(coin, "SELL");
+
+  else if (!signals.has(coin))
+    signals.set(coin, "HOLD");
 }
 
 function executeTrade(coin: string, signal: Signal, price: number, time: string) {
-  if (signal !== "BUY" && signal !== "SELL") return;
-  if (lastTriggeredSignal.get(coin) === signal) return;
+  if (signal !== "BUY" && signal !== "SELL")
+    return;
+
+  if (lastTriggeredSignal.get(coin) === signal)
+    return;
+
   lastTriggeredSignal.set(coin, signal);
-  if (pendingOrders.has(coin)) return;
+  if (pendingOrders.has(coin))
+    return;
+
   if (config.liveTrading) {
-    if (livePending.has(coin)) return;
-    if (pendingOrders.has(coin)) return;
+    if (livePending.has(coin))
+      return;
+
+    if (pendingOrders.has(coin))
+      return;
+
     pendingOrders.add(coin);
+
     void executeLiveTrade(coin, signal, price, time);
+
     return;
   }
   if (signal === "BUY") {
@@ -194,10 +325,11 @@ function executeTrade(coin: string, signal: Signal, price: number, time: string)
       db.prepare("INSERT INTO sma_paper_state (id,balance,realized_pnl) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET balance=excluded.balance, realized_pnl=excluded.realized_pnl").run(nextBalance, realizedPnL);
       db.prepare("INSERT INTO sma_paper_positions (coin,entry_price,quantity,invested_amount,opened_at) VALUES (?,?,?,?,?)").run(coin, price, quantity, config.paperTradeAmount, time);
     });
-    try { transaction(); } catch (error) { executionStatus.set(coin, `BUY BLOCKED: SQLITE ERROR`); console.error("Could not save paper BUY to SQLite:", error); return; }
+    try { transaction(); } catch { executionStatus.set(coin, "BUY BLOCKED: SQLITE ERROR"); addEvent("ERROR", `Could not save paper BUY for ${coin} to SQLite`); return; }
     balance = nextBalance;
     positions.set(coin, { entryPrice: price, quantity, investedAmount: config.paperTradeAmount, openedAt: time });
     executionStatus.set(coin, "BUY EXECUTED");
+    addEvent("TRADE", `Paper buy · ${coin} · ${config.currencySymbol}${config.paperTradeAmount.toFixed(2)}`);
   } else if (signal === "SELL") {
     const position = positions.get(coin);
     if (!position) { if (executionStatus.get(coin) !== "SELL EXECUTED") executionStatus.set(coin, "NO OPEN POSITION"); return; }
@@ -210,10 +342,11 @@ function executeTrade(coin: string, signal: Signal, price: number, time: string)
       db.prepare("DELETE FROM sma_paper_positions WHERE coin=?").run(coin);
       db.prepare("INSERT INTO sma_paper_state (id,balance,realized_pnl) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET balance=excluded.balance, realized_pnl=excluded.realized_pnl").run(nextBalance, nextRealizedPnL);
     });
-    try { transaction(); } catch (error) { executionStatus.set(coin, "SELL BLOCKED: SQLITE ERROR"); console.error("Could not save paper SELL to SQLite:", error); return; }
+    try { transaction(); } catch { executionStatus.set(coin, "SELL BLOCKED: SQLITE ERROR"); addEvent("ERROR", `Could not save paper SELL for ${coin} to SQLite`); return; }
     balance = nextBalance; realizedPnL = nextRealizedPnL;
     trades.push({ coin, entryPrice: position.entryPrice, exitPrice: price, quantity: position.quantity, investedAmount: position.investedAmount, saleProceeds: proceeds, realizedPnL: pnl, openedAt: position.openedAt, closedAt: time });
     positions.delete(coin); executionStatus.set(coin, "SELL EXECUTED");
+    addEvent("TRADE", `Paper sell · ${coin} · P&L ${pnl.toFixed(2)} ${config.quote}`);
   }
 }
 
@@ -240,14 +373,16 @@ async function executeLiveTrade(coin: string, signal: Signal, price: number, tim
     executionStatus.set(coin, `LIVE ${signal} SENT ${id}`);
   } catch (error) {
     executionStatus.set(coin, `LIVE ${signal} FAILED`);
-    console.error(`CoinDCX live ${signal.toLowerCase()} failed for ${coin}:`, error instanceof Error ? error.message : error);
+    addEvent("ERROR", `CoinDCX live ${signal.toLowerCase()} failed for ${coin}: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
     pendingOrders.delete(coin);
     render();
   }
 }
 
-function normalize(value: unknown) { return String(value).toUpperCase().replace(/[^A-Z0-9]/g, ""); }
+function normalize(value: unknown) {
+  return String(value).trim().toUpperCase().replace(/^(?:I|B|KC)-/, "").replace(/[^A-Z0-9]/g, "");
+}
 
 function extractPrices(response: unknown): Record<string, unknown> {
   try {
@@ -278,52 +413,37 @@ function handlePrices(response: unknown) {
     updateStrategy(coin, price);
     executeTrade(coin, signals.get(coin) ?? "HOLD", price, executedAt);
   }
+  render();
 }
 
 async function pollPublicTicker() {
+  if (tickerPollInFlight)
+    return;
+
+  tickerPollInFlight = true;
   try {
     const response = await axios.get<Array<{ market?: string; last_price?: string | number }>>("https://api.coindcx.com/exchange/ticker", { timeout: 10_000 });
     if (!Array.isArray(response.data)) throw new Error("Unexpected ticker response format");
-    const selected = new Set(coins.map(exchangeMarketSymbol));
+    const selected = new Set(coins.map(normalize));
     const pricesByMarket: Record<string, number> = {};
     for (const row of response.data) {
-      const market = exchangeMarketSymbol(row.market ?? "");
+      const market = normalize(row.market ?? "");
       const price = Number(row.last_price);
-      if (selected.has(market) && Number.isFinite(price) && price > 0) pricesByMarket[market] = price;
+      if (selected.has(market) && Number.isFinite(price) && price > 0) {
+        const coin = coins.find(symbol => normalize(symbol) === market);
+        if (coin) pricesByMarket[coin] = price;
+      }
     }
     if (Object.keys(pricesByMarket).length) handlePrices({ data: { prices: pricesByMarket } });
     else if (!coins.every(coin => prices.has(coin))) marketError = `No ticker rows found for ${coins.join(", ")}`;
   } catch (error) {
     marketError = error instanceof Error ? error.message : String(error);
+  } finally {
+    tickerPollInFlight = false;
   }
 }
 
-function formatPrice(price: number | undefined): string {
-  if (price === undefined) return "—";
-  const decimals = price >= 1 ? 2 : price >= 0.01 ? 4 : price >= 0.0001 ? 6 : 8;
-  return `${config.currencySymbol}${price.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
-}
-
-function color(text: string, code: number) { return `\u001b[${code}m${text}\u001b[0m`; }
-function pad(text: string, width: number, align: "left" | "right" | "center" = "left") {
-  const clean = text.replace(/\u001b\[[0-9;]*m/g, "");
-  const spaces = Math.max(0, width - clean.length);
-  if (align === "right") return " ".repeat(spaces) + text;
-  if (align === "center") return " ".repeat(Math.floor(spaces / 2)) + text + " ".repeat(Math.ceil(spaces / 2));
-  return text + " ".repeat(spaces);
-}
-
-function table(title: string, headers: string[], rows: string[][], widths: number[]) {
-  const rule = `┌${widths.map(width => "─".repeat(width + 2)).join("┬")}┐`;
-  const mid = `├${widths.map(width => "─".repeat(width + 2)).join("┼")}┤`;
-  const end = `└${widths.map(width => "─".repeat(width + 2)).join("┴")}┘`;
-  const rowLine = (row: string[]) => `│ ${row.map((cell, index) => pad(cell, widths[index] ?? 0, index === 0 ? "center" : "right")).join(" │ ")} │`;
-  return [color(title, 1), rule, rowLine(headers), mid, ...rows.map(rowLine), end].join("\n");
-}
-
-function pnlColor(value: number) { return color(formatPrice(value), value >= 0 ? 32 : 31); }
-
-function dashboard(): string {
+export function getPaperDashboardSnapshot(): DashboardSnapshot {
   const portfolioPositions = config.liveTrading ? livePositions : positions;
   const portfolioTrades = config.liveTrading ? liveTrades : trades;
   const quoteBalance = accountBalances.find(row => row.currency === config.quote)?.balance ?? 0;
@@ -332,57 +452,42 @@ function dashboard(): string {
   const marketValue = open.reduce((sum, [coin, p]) => sum + p.quantity * (prices.get(coin) ?? p.entryPrice), 0);
   const unrealized = open.reduce((sum, [coin, p]) => sum + ((prices.get(coin) ?? p.entryPrice) - p.entryPrice) * p.quantity, 0);
   const portfolio = (config.liveTrading ? quoteBalance : balance) + marketValue;
-  const accountRows = [
-    [formatPrice(config.liveTrading ? quoteBalance : config.capital), formatPrice(config.liveTrading ? quoteBalance : balance), formatPrice(invested), formatPrice(marketValue)],
-    [pnlColor(portfolioTrades.reduce((sum, trade) => sum + trade.realizedPnL, 0)), pnlColor(unrealized), color(formatPrice(portfolio), 36), color(String(open.length), 36)],
-  ];
-  const marketRows = coins.map(coin => {
-    const price = prices.get(coin); const direction = directions.get(coin) ?? "NEW"; const signal = signals.get(coin) ?? "WAITING DATA";
-    const priceText = price === undefined ? "WAITING" : direction === "UP" ? color(formatPrice(price), 32) : direction === "DOWN" ? color(formatPrice(price), 31) : direction === "NEW" ? color(formatPrice(price), 36) : formatPrice(price);
-    const move = direction === "UP" ? color("▲ UP", 32) : direction === "DOWN" ? color("▼ DOWN", 31) : direction === "NEW" ? color("● NEW", 36) : "— SAME";
-    const signalText = signal === "BUY" ? color(signal, 32) : signal === "SELL" ? color(signal, 31) : signal === "WAITING DATA" ? color(signal, 33) : signal;
-    const status = executionStatus.get(coin) ?? "—";
-    const statusText = status.includes("BLOCKED") ? color(status, 31) : status.includes("EXECUTED") ? color(status, 32) : ["POSITION ALREADY OPEN", "POSITION RESTORED"].includes(status) ? color(status, 36) : status;
-    return [coin, priceText, move, formatPrice(fastSma.get(coin)), formatPrice(slowSma.get(coin)), signalText, statusText, updatedAt.get(coin) ?? "—"];
-  });
   const completed = portfolioTrades.length;
   const wins = portfolioTrades.filter(t => t.realizedPnL > 0); const losses = portfolioTrades.filter(t => t.realizedPnL < 0);
-  const breakeven = completed - wins.length - losses.length;
   const grossProfit = wins.reduce((sum, t) => sum + t.realizedPnL, 0);
   const grossLoss = losses.reduce((sum, t) => sum + Math.abs(t.realizedPnL), 0);
-  const net = portfolioTrades.reduce((sum, t) => sum + t.realizedPnL, 0);
-  const averageWin = wins.length ? grossProfit / wins.length : 0;
-  const averageLoss = losses.length ? losses.reduce((sum, t) => sum + t.realizedPnL, 0) / losses.length : 0;
   const pnls = portfolioTrades.map(t => t.realizedPnL);
-  const performanceRows = [
-    [String(completed), color(String(wins.length), 32), color(String(losses.length), 31), color(`${(completed ? wins.length / completed * 100 : 0).toFixed(2)}%`, 36)],
-    [color(formatPrice(grossProfit), 32), color(formatPrice(grossLoss), 31), color(formatPrice(averageWin), 32), color(formatPrice(averageLoss), 31)],
-    [String(breakeven), pnlColor(net), pnls.length ? pnlColor(Math.max(...pnls)) : "—", pnls.length ? pnlColor(Math.min(...pnls)) : "—"],
-  ];
-  const historyRows = portfolioTrades.slice(-HISTORY_LIMIT).reverse().map(t => [t.coin, formatPrice(t.entryPrice), formatPrice(t.exitPrice), t.quantity.toFixed(8), formatPrice(t.investedAmount), pnlColor(t.realizedPnL), t.openedAt, t.closedAt]);
-  if (!historyRows.length) historyRows.push(["—", "—", "—", "—", "—", color("NO COMPLETED TRADES", 33), "—", "—"]);
-  const width = Math.max(96, (process.stdout.columns ?? 120) - 2);
-  const border = (title: string, content: string) => `${color(`╭─ ${title} `, 36)}${color("─".repeat(Math.max(1, width - title.length - 5)), 36)}\n${content}\n${color("─".repeat(width), 36)}`;
-  const accountValues = [
-    [formatPrice(config.liveTrading ? quoteBalance : config.capital), formatPrice(config.liveTrading ? quoteBalance : balance), formatPrice(invested), formatPrice(marketValue)],
-    [pnlColor(portfolioTrades.reduce((sum, trade) => sum + trade.realizedPnL, 0)), pnlColor(unrealized), color(formatPrice(portfolio), 36), color(String(open.length), 36)],
-  ];
-  const account = table("", ["STARTING BALANCE", "AVAILABLE BALANCE", "INVESTED", "MARKET VALUE"], accountValues, [20, 20, 20, 20]) + "\n" + table("", ["REALIZED P&L", "UNREALIZED P&L", "PORTFOLIO VALUE", "OPEN POSITIONS"], [[pnlColor(portfolioTrades.reduce((sum, trade) => sum + trade.realizedPnL, 0)), pnlColor(unrealized), color(formatPrice(portfolio), 36), color(String(open.length), 36)]], [20, 20, 20, 20]);
-  const mode = config.liveTrading ? "LIVE" : "PAPER";
-  const market = table("", ["COIN", `PRICE (${config.quote})`, "MOVEMENT", `FAST SMA (${config.fastSMA})`, `SLOW SMA (${config.slowSMA})`, `${mode} SIGNAL`, "ORDER STATUS", "LAST UPDATE"], marketRows, [8, 16, 12, 16, 16, 15, 28, 12]);
-  const performance = table("", ["COMPLETED TRADES", "WINNING TRADES", "LOSING TRADES", "WIN RATE"], [performanceRows[0]!], [20, 20, 20, 20]) + "\n" + table("", ["GROSS PROFIT", "GROSS LOSS", "AVERAGE WIN", "AVERAGE LOSS"], [performanceRows[1]!], [20, 20, 20, 20]) + "\n" + table("", ["BREAKEVEN TRADES", "NET REALIZED P&L", "BEST TRADE", "WORST TRADE"], [performanceRows[2]!], [20, 20, 20, 20]);
-  const history = table(`Completed trades: ${completed} | Showing latest ${Math.min(HISTORY_LIMIT, completed)}`, ["COIN", "ENTRY PRICE", "EXIT PRICE", "QUANTITY", "INVESTED", "REALIZED P&L", "OPENED AT", "CLOSED AT"], historyRows, [8, 16, 16, 14, 14, 16, 20, 20]);
-  const footer = `Market socket: ${connectionStatus} | Account: ${accountConnectionStatus} | Mode: ${mode} | SMA: ${config.fastSMA}/${config.slowSMA} | CTRL+C to exit`;
-  const exchangeAccount = accountBalances.slice(0, 8).map(item => [item.currency, item.balance.toString(), item.locked_balance.toString()]);
-  if (!exchangeAccount.length) exchangeAccount.push([accountConnectionStatus.includes("OK") ? "No balance rows returned" : "Waiting for authenticated balance data", "—", "—"]);
-  const exchangeTable = table(`Balance API · ${accountConnectionStatus} | Private socket · ${privateSocketStatus}`, ["CURRENCY", "AVAILABLE", "LOCKED"], exchangeAccount, [34, 20, 20]);
-  const diagnostics = [marketError ? `Market data detail: ${marketError}` : "", accountError ? `Balance API detail: ${accountError}` : ""].filter(Boolean).join(" | ");
-  return [border(`${mode} ACCOUNT`, account), border("COINDCX EXCHANGE BALANCES", exchangeTable), border(`COINDCX MARKET + ${mode} STRATEGY`, market), color(footer, connectionStatus === "LIVE" ? 32 : 33), diagnostics ? color(diagnostics, 31) : "", border(`${mode} TRADING PERFORMANCE`, performance), border(`${mode} TRADE HISTORY · ${completed} completed`, history), ""].join("\n");
+  return {
+    mode: config.liveTrading ? "LIVE" : "PAPER", quote: config.quote, currencySymbol: config.currencySymbol,
+    strategy: `SMA ${config.fastSMA}/${config.slowSMA}`, marketStatus: connectionStatus, accountStatus: accountConnectionStatus,
+    privateSocketStatus, marketError, accountError, initialBalance: config.liveTrading ? quoteBalance : config.capital,
+    availableBalance: config.liveTrading ? quoteBalance : balance, invested, marketValue, portfolioValue: portfolio,
+    realizedPnL: portfolioTrades.reduce((sum, trade) => sum + trade.realizedPnL, 0), unrealizedPnL: unrealized,
+    openPositions: open.length, totalTrades: completed, wins: wins.length, losses: losses.length, breakeven: completed - wins.length - losses.length,
+    winRate: completed ? wins.length / completed * 100 : 0, grossProfit, grossLoss,
+    averageWin: wins.length ? grossProfit / wins.length : 0,
+    averageLoss: losses.length ? losses.reduce((sum, t) => sum + t.realizedPnL, 0) / losses.length : 0,
+    bestTrade: pnls.length ? Math.max(...pnls) : 0, worstTrade: pnls.length ? Math.min(...pnls) : 0,
+    markets: coins.map(symbol => ({ symbol, price: prices.get(symbol), direction: directions.get(symbol) ?? "NEW", fastSma: fastSma.get(symbol), slowSma: slowSma.get(symbol), signal: signals.get(symbol) ?? "WAITING DATA", orderStatus: executionStatus.get(symbol) ?? "—", updatedAt: updatedAt.get(symbol) ?? "—" })),
+    positions: open.map(([symbol, position]) => {
+      const currentPrice = prices.get(symbol) ?? position.entryPrice;
+      const pnl = (currentPrice - position.entryPrice) * position.quantity;
+      return { symbol, quantity: position.quantity, entryPrice: position.entryPrice, currentPrice, invested: position.investedAmount, marketValue: position.quantity * currentPrice, pnl, pnlPercent: position.investedAmount ? pnl / position.investedAmount * 100 : 0, openedAt: position.openedAt };
+    }),
+    trades: [...portfolioTrades].slice(-HISTORY_LIMIT).reverse(), balances: [...accountBalances].slice(0, 8),
+    equity: [config.liveTrading ? quoteBalance : config.capital, ...portfolioTrades.map(t => t.realizedPnL)], events: [...events],
+  };
 }
 
 function render() {
-  if (!process.stdout.isTTY) { console.log(dashboard()); return; }
-  process.stdout.write("\u001b[?1049h\u001b[?25l\u001b[H\u001b[2J" + dashboard());
+  const snapshot = getPaperDashboardSnapshot();
+  for (const listener of snapshotListeners) listener(snapshot);
+}
+
+export function subscribePaperDashboard(listener: (snapshot: DashboardSnapshot) => void) {
+  snapshotListeners.add(listener);
+  listener(getPaperDashboardSnapshot());
+  return () => { snapshotListeners.delete(listener); };
 }
 
 function cleanup() {
@@ -394,8 +499,6 @@ function cleanup() {
   clearInterval(accountRetryTimer);
   socket?.disconnect();
   privateSocket?.disconnect();
-  if (process.stdout.isTTY) process.stdout.write("\u001b[?25h\u001b[?1049l");
-  console.log("\nApplication stopped.");
 }
 
 let refreshTimer: ReturnType<typeof setInterval>;
@@ -411,35 +514,59 @@ export async function runPaperTradingLoop(): Promise<never> {
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
   socket = io(SOCKET_URL, { transports: ["websocket"], reconnection: true, reconnectionAttempts: 0, reconnectionDelay: 1000, reconnectionDelayMax: 5000, autoConnect: false });
-  socket.on("connect", () => { connectionStatus = "LIVE · SUBSCRIBING"; socket?.emit("join", { channelName: PRICES_CHANNEL }); render(); });
-  socket.on("disconnect", () => { connectionStatus = "RECONNECTING"; render(); });
-  socket.on("connect_error", (error: Error) => { connectionStatus = "RECONNECTING"; marketError = error?.message ?? String(error); console.error("CoinDCX market socket connection failed:", marketError); render(); });
-  socket.on("error", (error: Error) => console.error("CoinDCX market socket error:", error?.message ?? error));
+  socket.on("connect", () => { connectionStatus = "LIVE · SUBSCRIBING"; addEvent("INFO", "Market socket connected · subscribing"); socket?.emit("join", { channelName: PRICES_CHANNEL }); render(); });
+  socket.on("disconnect", () => { connectionStatus = "RECONNECTING"; addEvent("WARN", "Market socket disconnected · reconnecting"); render(); });
+  socket.on("connect_error", (error: Error) => { connectionStatus = "RECONNECTING"; marketError = error?.message ?? String(error); addEvent("ERROR", `Market connection · ${marketError}`); render(); });
+  socket.on("error", (error: Error) => { marketError = error?.message ?? String(error); addEvent("ERROR", `Market socket · ${marketError}`); render(); });
   socket.on(PRICES_EVENT, handlePrices);
   if (config.coindcxApiKey && config.coindcxApiSecret) {
     accountConnectionStatus = "CONNECTING";
     privateSocket = connectPrivateAccount({
-      onBalance: data => { try { saveBalances(data); render(); } catch (error) { console.error("Balance update persistence failed:", error); } },
-      onOrder: data => { try { saveAccountEvent("order", data); render(); } catch (error) { console.error("Order update persistence failed:", error); } },
-      onTrade: data => { try { saveAccountEvent("trade", data); render(); } catch (error) { console.error("Trade update persistence failed:", error); } },
+      onBalance: data => {
+        try {
+          saveBalances(data);
+          render();
+        } catch (error) {
+          addEvent("ERROR", `Balance update persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+
+      onOrder: data => { try { saveAccountEvent("order", data); render(); } catch (error) { addEvent("ERROR", `Order update persistence failed: ${error instanceof Error ? error.message : String(error)}`); render(); } },
+      onTrade: data => { try { saveAccountEvent("trade", data); render(); } catch (error) { addEvent("ERROR", `Trade update persistence failed: ${error instanceof Error ? error.message : String(error)}`); render(); } },
       onStatus: status => { privateSocketStatus = status; render(); },
     });
-    const refreshBalances = () => void getBalances().then(saveBalances).then(render).catch(error => { accountConnectionStatus = "AUTH ERROR"; accountError = error instanceof Error ? error.message : String(error); console.error("CoinDCX balance request failed:", accountError); render(); });
+    const refreshBalances = () => void getBalances().then(saveBalances).then(render).catch(error => {
+      accountConnectionStatus = "AUTH ERROR";
+      accountError = error instanceof Error ? error.message : String(error);
+      if ((error as { response?: { status?: number } })?.response?.status === 401) {
+        clearInterval(accountRetryTimer);
+        accountConnectionStatus = "AUTH ERROR · CHECK API KEY";
+      }
+      render();
+    });
     refreshBalances();
     accountRetryTimer = setInterval(refreshBalances, 60_000);
   } else {
     accountConnectionStatus = "NO API CREDENTIALS";
   }
   refreshTimer = setInterval(render, config.refreshInterval);
+
   heartbeatTimer = setInterval(() => {
-    if (socket?.connected) socket.emit("ping", { data: "Ping message" });
-    if (privateSocket?.connected) privateSocket.emit("ping", { data: "Ping message" });
+    if (socket?.connected)
+      socket.emit("ping", { data: "Ping message" });
+
+    if (privateSocket?.connected)
+      privateSocket.emit("ping", { data: "Ping message" });
   }, 25_000);
+
   marketFallbackTimer = setInterval(() => {
-    if (!socket?.connected || !prices.size || Date.now() - lastPriceReceivedAt > 5000) void pollPublicTicker().then(render);
-  }, 3000);
+    if (!socket?.connected || !prices.size || Date.now() - lastPriceReceivedAt > 1500) void pollPublicTicker().then(render);
+  }, 1000);
+
   render();
+
   socket.connect();
-  await new Promise<never>(() => {});
+
+  await new Promise<never>(() => { });
   throw new Error("Paper trading loop stopped unexpectedly");
 }

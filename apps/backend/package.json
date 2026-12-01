@@ -1,8 +1,11 @@
 {
-  "name": "trading-bot",
+  "name": "@bot/backend",
   "module": "index.ts",
   "type": "module",
   "private": true,
+  "exports": {
+    "./paper": "./src/paper/loop.ts"
+  },
   "scripts": {
     "start": "bun run index.ts",
     "paper": "bun run index.ts paper",

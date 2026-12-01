@@ -237,5 +237,3 @@ if (!paperStateColumns.some(column => column.name === "initial_capital")) {
 }
 const dailyPnlColumns = db.prepare("PRAGMA table_info(paper_daily_pnl)").all() as Array<{ name: string }>;
 if (!dailyPnlColumns.some(column => column.name === "start_equity")) db.exec("ALTER TABLE paper_daily_pnl ADD COLUMN start_equity REAL");
-
-console.log("SQLite init!!");

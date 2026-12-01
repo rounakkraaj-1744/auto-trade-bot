@@ -1,5 +1,5 @@
 import dotenv from "dotenv"
-dotenv.config()
+dotenv.config({ quiet: true })
 
 function number(name: string, fallback: number): number {
   const raw = process.env[name];

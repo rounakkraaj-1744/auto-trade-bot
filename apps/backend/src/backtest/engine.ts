@@ -59,11 +59,17 @@ export function runBacktest( markets: Market[], overrides: Partial<BacktestConfi
     if ( cfg.initialCapital <= 0 || cfg.riskPerTrade <= 0 || cfg.maxPositionPercent <= 0 || cfg.maxPositionPercent > 1 || cfg.stopLossPercent <= 0 || cfg.takeProfitPercent <= 0 || cfg.feePercent < 0 || cfg.slippagePercent < 0 || cfg.dailyLossLimit <= 0 || !Number.isInteger(cfg.maxConcurrentPositions) || cfg.maxConcurrentPositions < 1 ) {
         throw new Error("Invalid backtest configuration");
     }
+
     if (!Number.isInteger(cfg.fastEMA) || !Number.isInteger(cfg.slowEMA) || cfg.fastEMA < 1 || cfg.fastEMA >= cfg.slowEMA || !Number.isInteger(cfg.rsiPeriod) || cfg.rsiPeriod < 1 || cfg.rsiMin < 0 || cfg.rsiMax > 100 || cfg.rsiMin > cfg.rsiMax || !Number.isFinite(cfg.feePercent) || !Number.isFinite(cfg.slippagePercent) || cfg.slippagePercent >= 1) {
         throw new Error("Invalid backtest strategy or execution configuration");
     }
-    if (!markets.length || markets.some(m => !m.candles15m.length || !m.candles1h.length)) throw new Error("Backtest requires non-empty 15m and 1h candle series for every market");
-    if (new Set(markets.map(m => m.symbol)).size !== markets.length) throw new Error("Backtest market symbols must be unique");
+
+    if (!markets.length || markets.some(m => !m.candles15m.length || !m.candles1h.length)) 
+        throw new Error("Backtest requires non-empty 15m and 1h candle series for every market");
+
+    if (new Set(markets.map(m => m.symbol)).size !== markets.length) 
+        throw new Error("Backtest market symbols must be unique");
+
     for (const market of markets) {
         if (market.candles15m.some((c, i) => i > 0 && c.time <= market.candles15m[i - 1]!.time) || market.candles1h.some((c, i) => i > 0 && c.time <= market.candles1h[i - 1]!.time)) {
             throw new Error(`Candles for ${market.symbol} must be strictly ordered by timestamp`);
@@ -83,7 +89,9 @@ export function runBacktest( markets: Market[], overrides: Partial<BacktestConfi
     const tradeFees = new Map<string, { entryFee: number; exitFee: number }>();
 
     const candleBySymbolAndTime = new Map<string, Candle>();
-    for (const market of markets) for (const candle of market.candles15m) candleBySymbolAndTime.set(`${market.symbol}:${candle.time}`, candle);
+    for (const market of markets) 
+        for (const candle of market.candles15m) 
+            candleBySymbolAndTime.set(`${market.symbol}:${candle.time}`, candle);
 
     const events = markets.flatMap(market =>
         market.candles15m.map((candle, index) => ({
@@ -188,12 +196,14 @@ export function runBacktest( markets: Market[], overrides: Partial<BacktestConfi
 
             const day = new Date(candle.time).toISOString().slice(0, 10);
 
-            if (index < 1) continue;
+            if (index < 1) 
+                continue;
 
             const signalCandles = market.candles15m.slice(0, index);
             const signal = getSignal(signalCandles, market.candles1h, signalCandles.length - 1, positions.has(market.symbol), signalConfig);
 
-            if ((dailyPnL.get(day) ?? 0) <= -cfg.dailyLossLimit) haltedDays.add(day);
+            if ((dailyPnL.get(day) ?? 0) <= -cfg.dailyLossLimit) 
+                haltedDays.add(day);
 
             const currentPosition = positions.get(market.symbol);
 
@@ -204,7 +214,9 @@ export function runBacktest( markets: Market[], overrides: Partial<BacktestConfi
                 candle.time,
                 "BEARISH_CROSS"
             );
-            if ((dailyPnL.get(day) ?? 0) <= -cfg.dailyLossLimit) haltedDays.add(day);
+
+            if ((dailyPnL.get(day) ?? 0) <= -cfg.dailyLossLimit) 
+                haltedDays.add(day);
             }
 
             if (signal === "BUY" && !positions.has(market.symbol) && !haltedDays.has(day) && positions.size < cfg.maxConcurrentPositions) {
@@ -235,33 +247,49 @@ export function runBacktest( markets: Market[], overrides: Partial<BacktestConfi
         currentTime = time;
         for (const openPosition of [...positions.values()]) {
             const openCandle = candleBySymbolAndTime.get(`${openPosition.symbol}:${time}`);
-            if (!openCandle || openCandle.time <= openPosition.entryTime) continue;
+
+            if (!openCandle || openCandle.time <= openPosition.entryTime) 
+                continue;
+
             const stopHit = openCandle.low <= openPosition.stopLoss;
             const targetHit = openCandle.high >= openPosition.takeProfit;
+
             if (stopHit || targetHit) {
-                const price = stopHit
-                    ? (openCandle.open <= openPosition.stopLoss ? openCandle.open : openPosition.stopLoss)
-                    : (openCandle.open >= openPosition.takeProfit ? openCandle.open : openPosition.takeProfit);
+                const price = stopHit ? (openCandle.open <= openPosition.stopLoss ? openCandle.open : openPosition.stopLoss) : (openCandle.open >= openPosition.takeProfit ? openCandle.open : openPosition.takeProfit);
+               
                 closePosition(openPosition, price, time, stopHit ? "STOP_LOSS" : "TAKE_PROFIT");
+
                 const closeDay = new Date(time).toISOString().slice(0, 10);
-                if ((dailyPnL.get(closeDay) ?? 0) <= -cfg.dailyLossLimit) haltedDays.add(closeDay);
+
+                if ((dailyPnL.get(closeDay) ?? 0) <= -cfg.dailyLossLimit)
+                    haltedDays.add(closeDay);
             }
         }
+
         const equity = markEquity();
         const day = new Date(time).toISOString().slice(0, 10);
-        if (!dailyStartEquity.has(day)) dailyStartEquity.set(day, equity);
+
+        if (!dailyStartEquity.has(day)) 
+            dailyStartEquity.set(day, equity);
+
         const dailyEquityPnL = equity - dailyStartEquity.get(day)!;
-        if (dailyEquityPnL <= -cfg.dailyLossLimit) haltedDays.add(day);
+
+        if (dailyEquityPnL <= -cfg.dailyLossLimit) 
+            haltedDays.add(day);
+
         updateDrawdown(equity);
+
         let unrealizedPnL = 0;
         for (const position of positions.values()) {
             const mark = candleBySymbolAndTime.get(`${position.symbol}:${time}`);
-            if (mark) unrealizedPnL += position.quantity * mark.close - position.quantity * position.entryPrice - position.entryFee;
+            if (mark) 
+                unrealizedPnL += position.quantity * mark.close - position.quantity * position.entryPrice - position.entryFee;
         }
         equityCurve.push({ time, equity, cash, realizedPnL, unrealizedPnL });
     }
     const lastTime = allTimes.at(-1);
-    if (lastTime !== undefined) currentTime = lastTime;
+    if (lastTime !== undefined) 
+        currentTime = lastTime;
 
     for (const position of [...positions.values()]) {
         const market = markets.find(

@@ -24,7 +24,6 @@ describe("runBacktest", () => {
     const candles15m = Array.from({ length: 80 }, (_, i) => candle(i * 15 * 60_000, 100, 100, 100, 100));
     candles15m[40] = candle(40 * 15 * 60_000, 100, 110, 80, 100);
     const candles1h = Array.from({ length: 30 }, (_, i) => candle(i * 60 * 60_000, 100, 100, 100, 100));
-    // Constant prices produce no entry signal; this also exercises same-time portfolio marks.
     const result = runBacktest([{ symbol: "BTCINR", candles15m, candles1h }], { initialCapital: 1000 });
     expect(result.trades).toHaveLength(0);
   });

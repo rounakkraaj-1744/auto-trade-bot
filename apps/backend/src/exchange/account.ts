@@ -83,28 +83,48 @@ export function roundQuantity(quantity: number, precision: number, step?: number
 }
 
 export async function createSpotOrder(order: CreateSpotOrder): Promise<unknown> {
-  if (!config.liveTrading) throw new Error("Live order placement is disabled. Set LIVE_TRADING=true to enable it.");
-  if (!Number.isFinite(order.quantity) || order.quantity <= 0) throw new Error("Order quantity must be positive and finite");
+  if (!config.liveTrading)
+    throw new Error("Live order placement is disabled. Set LIVE_TRADING=true to enable it.")
+    ;
+  if (!Number.isFinite(order.quantity) || order.quantity <= 0)
+    throw new Error("Order quantity must be positive and finite");
+
   const orderType = order.type ?? "market_order";
+
   if (orderType === "limit_order" && (!Number.isFinite(order.price) || (order.price ?? 0) <= 0)) {
     throw new Error("A positive price is required for a limit order");
   }
+
   const orderLimit = Number(process.env.LIVE_ORDERS_PER_RUN_LIMIT ?? "0");
+
   if (!Number.isInteger(orderLimit) || orderLimit < 1) {
     throw new Error("Live order placement requires a positive LIVE_ORDERS_PER_RUN_LIMIT as an explicit per-run order cap");
   }
+
   if (submittedOrdersThisRun >= orderLimit) {
     throw new Error(`Live order limit reached (${orderLimit} order${orderLimit === 1 ? "" : "s"} this run)`);
   }
+
   const market = exchangeMarketSymbol(order.market);
   const details = (await getMarketDetails()).find(item => exchangeMarketSymbol(item.coindcx_name) === market);
-  if (!details || details.status !== "active") throw new Error(`CoinDCX market ${market} is unavailable or inactive`);
-  if (!details.order_types.includes(orderType)) throw new Error(`${orderType} is not enabled for ${market}`);
+
+  if (!details || details.status !== "active")
+    throw new Error(`CoinDCX market ${market} is unavailable or inactive`);
+
+  if (!details.order_types.includes(orderType))
+    throw new Error(`${orderType} is not enabled for ${market}`);
+
   const quantity = roundQuantity(order.quantity, details.target_currency_precision, details.step);
   const minimumQuantity = Math.max(details.min_quantity, 10 ** -details.target_currency_precision);
-  if (quantity < minimumQuantity) throw new Error(`Order quantity ${quantity} is below ${market}'s minimum ${minimumQuantity}`);
+
+  if (quantity < minimumQuantity)
+    throw new Error(`Order quantity ${quantity} is below ${market}'s minimum ${minimumQuantity}`);
+
   const maximumQuantity = orderType === "market_order" ? details.max_quantity_market ?? details.max_quantity : details.max_quantity;
-  if (quantity > maximumQuantity) throw new Error(`Order quantity ${quantity} exceeds ${market}'s maximum ${maximumQuantity}`);
+
+  if (quantity > maximumQuantity)
+    throw new Error(`Order quantity ${quantity} exceeds ${market}'s maximum ${maximumQuantity}`);
+
   const body: Record<string, unknown> = {
     side: order.side,
     order_type: orderType,
@@ -112,8 +132,12 @@ export async function createSpotOrder(order: CreateSpotOrder): Promise<unknown> 
     total_quantity: quantity,
     client_order_id: order.clientOrderId ?? randomUUID().replaceAll("-", ""),
   };
-  if (orderType === "limit_order") body.price_per_unit = order.price;
+
+  if (orderType === "limit_order")
+    body.price_per_unit = order.price;
+
   submittedOrdersThisRun++;
+
   try {
     return await signedPost("/exchange/v1/orders/create", body);
   } catch (error) {
